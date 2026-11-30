@@ -168,6 +168,31 @@ _frame_mapping_ddb_key (int idx) {
     return frame_mapping[idx + MAP_DDB];
 }
 
+// map of id3v2 URL link frames (W***), field names follow the ID3v2.4 frame descriptions
+// order: ddb, id3-2.3/2.4, id3-2.2, "1" if the frame may appear more than once
+#define URL_FRAME_MAPPINGS 4
+enum {
+    URL_MAP_DDB = 0,
+    URL_MAP_ID3V24 = 1,
+    URL_MAP_ID3V22 = 2,
+    URL_MAP_MULTI = 3
+};
+
+static const char *url_frame_mapping[] = {
+    "COMMERCIAL_INFORMATION", "WCOM", "WCM", "1",
+    "COPYRIGHT_LEGAL_INFORMATION", "WCOP", "WCP", NULL,
+    "OFFICIAL_AUDIO_FILE_WEBPAGE", "WOAF", "WAF", NULL,
+    "OFFICIAL_ARTIST_WEBPAGE", "WOAR", "WAR", "1",
+    "OFFICIAL_AUDIO_SOURCE_WEBPAGE", "WOAS", "WAS", NULL,
+    "OFFICIAL_INTERNET_RADIO_STATION_HOMEPAGE", "WORS", NULL, NULL,
+    "PAYMENT", "WPAY", NULL, NULL,
+    "PUBLISHERS_OFFICIAL_WEBPAGE", "WPUB", "WPB", NULL,
+    NULL
+};
+
+// user defined URL link frames (WXXX) are mapped to "WWW" or "WWW <description>"
+#define WXXX_FIELD_PREFIX "WWW"
+
 // replaygain key names in both id3v2.3+ TXX and APEv2
 static const char *tag_rg_names[] = {
     "REPLAYGAIN_ALBUM_GAIN",
@@ -2456,6 +2481,230 @@ _id3v2_find_tdat (DB_id3v2_tag_t *tag, const char *sb_charset, int *month, int *
     return 0;
 }
 
+// Split a WXXX/WXX frame payload: encoding byte, terminated description, ISO-8859-1 URL.
+// Returns 0 on success, -1 if the frame is malformed.
+static int
+junk_id3v2_split_wxxx (const uint8_t *data, int size, int *desc_len, const uint8_t **url, int *url_len) {
+    if (size < 2) {
+        return -1;
+    }
+    uint8_t encoding = data[0];
+    const uint8_t *p = data + 1;
+    int remaining = size - 1;
+    int len = 0;
+    int term = 1;
+    if (encoding == 1 || encoding == 2) {
+        term = 2;
+        while (len + 1 < remaining && (p[len] || p[len + 1])) {
+            len += 2;
+        }
+    }
+    else {
+        while (len < remaining && p[len]) {
+            len++;
+        }
+    }
+    if (len + term > remaining) {
+        return -1;
+    }
+    const uint8_t *u = p + len + term;
+    int ulen = 0;
+    while (ulen < remaining - len - term && u[ulen]) {
+        ulen++;
+    }
+    *desc_len = len;
+    *url = u;
+    *url_len = ulen;
+    return 0;
+}
+
+// Field name for a WXXX description: "WWW" or "WWW <description>"; the result must be freed
+static char *
+junk_wxxx_field_name (const char *descr) {
+    if (!descr || !*descr) {
+        return strdup (WXXX_FIELD_PREFIX);
+    }
+    size_t len = strlen (WXXX_FIELD_PREFIX) + 1 + strlen (descr) + 1;
+    char *name = malloc (len);
+    snprintf (name, len, "%s %s", WXXX_FIELD_PREFIX, descr);
+    return name;
+}
+
+// Remember the field names of the existing WXXX frames, to preserve the case of their descriptions
+static void
+junk_id3v2_collect_wxxx_field_names (DB_id3v2_tag_t *tag, junk_field_names_t *list) {
+    for (DB_id3v2_frame_t *f = tag->frames; f; f = f->next) {
+        if (strcmp (f->id, "WXXX")) {
+            continue;
+        }
+        int desc_len;
+        const uint8_t *url;
+        int url_len;
+        if (junk_id3v2_split_wxxx (f->data, f->size, &desc_len, &url, &url_len)) {
+            continue;
+        }
+        char *descr = NULL;
+        if (desc_len > 0) {
+            descr = convstr_id3v2 (NULL, tag->version[0], f->data[0], f->data + 1, desc_len, NULL);
+        }
+        char *name = junk_wxxx_field_name (descr);
+        junk_field_names_add (list, name);
+        free (name);
+        free (descr);
+    }
+}
+
+// URL link frame (W***): ISO-8859-1 URL, no encoding byte
+static DB_id3v2_frame_t *
+junk_id3v2_add_url_frame (DB_id3v2_tag_t *tag, const char *frame_id, const char *url) {
+    size_t inlen = strlen (url);
+    if (inlen == 0) {
+        return NULL;
+    }
+    char *out = malloc (inlen + 1);
+    int res = junk_iconv (url, (int)inlen, out, (int)inlen + 1, UTF8_STR, "iso8859-1");
+    if (res <= 0) {
+        trace ("url frame %s: value can't be converted to iso8859-1, skipped\n", frame_id);
+        free (out);
+        return NULL;
+    }
+
+    DB_id3v2_frame_t *f = malloc (sizeof (DB_id3v2_frame_t) + res);
+    memset (f, 0, sizeof (DB_id3v2_frame_t));
+    strcpy (f->id, frame_id);
+    f->size = res;
+    memcpy (f->data, out, res);
+    free (out);
+
+    return junk_id3v2_append_frame (tag, f);
+}
+
+// User defined URL link frame (WXXX): encoding, description, ISO-8859-1 URL
+static DB_id3v2_frame_t *
+junk_id3v2_add_wxxx_frame (DB_id3v2_tag_t *tag, const char *descr, const char *url) {
+    size_t ulen = strlen (url);
+    size_t dlen = strlen (descr);
+    if (ulen == 0) {
+        return NULL;
+    }
+
+    char *url_out = malloc (ulen + 1);
+    int url_res = junk_iconv (url, (int)ulen, url_out, (int)ulen + 1, UTF8_STR, "iso8859-1");
+    if (url_res <= 0) {
+        trace ("WXXX: url can't be converted to iso8859-1, skipped\n");
+        free (url_out);
+        return NULL;
+    }
+
+    uint8_t encoding = 0;
+    int term = 1;
+    int desc_res = 0;
+    size_t desc_size = dlen * 4 + 2;
+    char *desc_out = malloc (desc_size);
+    if (dlen > 0) {
+        if (tag->version[0] == 4) {
+            encoding = 3;
+            memcpy (desc_out, descr, dlen);
+            desc_res = (int)dlen;
+        }
+        else {
+            desc_res = junk_iconv (descr, (int)dlen, desc_out, (int)desc_size, UTF8_STR, "iso8859-1");
+            if (desc_res == -1) {
+                desc_res = junk_iconv (descr, (int)dlen, desc_out + 2, (int)desc_size - 2, UTF8_STR, "UCS-2LE");
+                if (desc_res == -1) {
+                    free (url_out);
+                    free (desc_out);
+                    return NULL;
+                }
+                desc_out[0] = (char)0xff;
+                desc_out[1] = (char)0xfe;
+                desc_res += 2;
+                encoding = 1;
+                term = 2;
+            }
+        }
+    }
+
+    size_t size = 1 + desc_res + term + url_res;
+    DB_id3v2_frame_t *f = malloc (sizeof (DB_id3v2_frame_t) + size);
+    memset (f, 0, sizeof (DB_id3v2_frame_t));
+    strcpy (f->id, "WXXX");
+    f->size = (int)size;
+    f->data[0] = encoding;
+    memcpy (&f->data[1], desc_out, desc_res);
+    memset (&f->data[1 + desc_res], 0, term);
+    memcpy (&f->data[1 + desc_res + term], url_out, url_res);
+    free (url_out);
+    free (desc_out);
+
+    return junk_id3v2_append_frame (tag, f);
+}
+
+// Remove all URL link frames which are mapped to fields (they will be refilled from track metadata)
+static void
+junk_id3v2_remove_url_frames (DB_id3v2_tag_t *tag) {
+    for (int i = 0; url_frame_mapping[i]; i += URL_FRAME_MAPPINGS) {
+        junk_id3v2_remove_frames (tag, url_frame_mapping[i + URL_MAP_ID3V24]);
+    }
+    junk_id3v2_remove_frames (tag, "WXXX");
+}
+
+// If the metadata field maps to a URL link frame, add the frame(s) and return 1, otherwise return 0
+static int
+junk_id3v2_add_url_frames_from_meta (DB_id3v2_tag_t *tag, DB_metaInfo_t *meta, const junk_field_names_t *existing_wxxx) {
+    const char *frame_id = NULL;
+    int multi = 0;
+    const char *wxxx_descr = NULL;
+
+    for (int i = 0; url_frame_mapping[i]; i += URL_FRAME_MAPPINGS) {
+        if (!strcasecmp (meta->key, url_frame_mapping[i + URL_MAP_DDB])) {
+            frame_id = url_frame_mapping[i + URL_MAP_ID3V24];
+            multi = url_frame_mapping[i + URL_MAP_MULTI] != NULL;
+            break;
+        }
+    }
+
+    size_t prefix_len = strlen (WXXX_FIELD_PREFIX);
+    if (!frame_id && !strncasecmp (meta->key, WXXX_FIELD_PREFIX, prefix_len)) {
+        // the field name as it was set, or as it is in the existing tag, to keep the case of the description
+        const char *name = junk_custom_field_name (existing_wxxx, meta);
+        if (strncasecmp (name, WXXX_FIELD_PREFIX, prefix_len)) {
+            name = meta->key;
+        }
+        if (name[prefix_len] == 0) {
+            wxxx_descr = "";
+        }
+        else if (name[prefix_len] == ' ' && name[prefix_len + 1] != 0) {
+            wxxx_descr = name + prefix_len + 1;
+        }
+    }
+
+    if (!frame_id && !wxxx_descr) {
+        return 0;
+    }
+
+    // a field may hold several values separated by \0
+    const char *v = meta->value;
+    const char *end = meta->value + meta->valuesize;
+    while (v < end) {
+        size_t l = strlen (v);
+        if (l > 0) {
+            if (frame_id) {
+                junk_id3v2_add_url_frame (tag, frame_id, v);
+                if (!multi) {
+                    break;
+                }
+            }
+            else {
+                junk_id3v2_add_wxxx_frame (tag, wxxx_descr, v);
+            }
+        }
+        v += l + 1;
+    }
+
+    return 1;
+}
+
 // TODO: some non-Txxx frames might still need charset conversion
 // TODO: 2.4 TDTG frame (tagging time) should not be converted, but might be useful to create it
 int
@@ -4280,6 +4529,59 @@ junk_id3v2_add_year (playItem_t *it, DB_id3v2_tag_t *id3v2_tag, const char *sb_c
     }
 }
 
+// Load a W*** URL link frame: ISO-8859-1 text, optionally null-terminated
+static int
+junk_id3v2_load_url_frame (playItem_t *it, const char *field_name, const uint8_t *readptr, int synched_size) {
+    if (synched_size <= 0 || synched_size > MAX_TEXT_FRAME_SIZE) {
+        return -1;
+    }
+    int len = 0;
+    while (len < synched_size && readptr[len]) {
+        len++;
+    }
+    if (len == 0) {
+        return -1;
+    }
+    char *url = convstr_id3v2 ("iso8859-1", 3, 0, readptr, len, NULL);
+    if (!url) {
+        return -1;
+    }
+    if (*url) {
+        pl_append_meta (it, field_name, url);
+    }
+    free (url);
+    return 0;
+}
+
+// Load a WXXX/WXX frame: encoding, description (terminated), ISO-8859-1 URL
+static int
+junk_id3v2_load_wxxx (const char *sb_charset, int version_major, playItem_t *it, const uint8_t *readptr, int synched_size) {
+    if (synched_size > MAX_TEXT_FRAME_SIZE) {
+        return -1;
+    }
+    int desc_len;
+    const uint8_t *urlp;
+    int url_len;
+    if (junk_id3v2_split_wxxx (readptr, synched_size, &desc_len, &urlp, &url_len) || url_len == 0) {
+        trace ("WXXX frame is malformed or empty, skipped\n");
+        return -1;
+    }
+
+    char *desc = NULL;
+    if (desc_len > 0) {
+        desc = convstr_id3v2 (sb_charset, version_major, readptr[0], readptr + 1, desc_len, NULL);
+    }
+    char *url = convstr_id3v2 ("iso8859-1", 3, 0, urlp, url_len, NULL);
+    if (url && *url) {
+        char *key = junk_wxxx_field_name (desc);
+        pl_append_meta (it, key, url);
+        free (key);
+    }
+    free (desc);
+    free (url);
+    return 0;
+}
+
 static int
 junk_id3v2_set_metadata_from_frame (playItem_t *it, DB_id3v2_tag_t *id3v2_tag, DB_id3v2_frame_t *frame, const char *sb_charset, int *found_wmp_popm) {
     int added = 0;
@@ -4401,6 +4703,16 @@ junk_id3v2_set_metadata_from_frame (playItem_t *it, DB_id3v2_tag_t *id3v2_tag, D
             }
             return junk_id3v2_load_txx (sb_charset, version_major, it, readptr, synched_size);
         }
+        else if (it && !strcmp (frameid, "WXXX")) {
+            return junk_id3v2_load_wxxx (sb_charset, version_major, it, readptr, synched_size);
+        }
+        else if (it && frameid[0] == 'W') {
+            for (int f = 0; url_frame_mapping[f]; f += URL_FRAME_MAPPINGS) {
+                if (!strcmp (frameid, url_frame_mapping[f + URL_MAP_ID3V24])) {
+                    return junk_id3v2_load_url_frame (it, url_frame_mapping[f + URL_MAP_DDB], readptr, synched_size);
+                }
+            }
+        }
     }
 
     // parse basic 2.2 text frames
@@ -4465,6 +4777,17 @@ junk_id3v2_set_metadata_from_frame (playItem_t *it, DB_id3v2_tag_t *id3v2_tag, D
                 return -1;
             }
             return junk_id3v2_load_txx (sb_charset, version_major, it, readptr, synched_size);
+        }
+        else if (it && !strcmp (frameid, "WXX")) {
+            return junk_id3v2_load_wxxx (sb_charset, version_major, it, readptr, synched_size);
+        }
+        else if (it && frameid[0] == 'W') {
+            for (int f = 0; url_frame_mapping[f]; f += URL_FRAME_MAPPINGS) {
+                const char *id22 = url_frame_mapping[f + URL_MAP_ID3V22];
+                if (id22 && !strcmp (frameid, id22)) {
+                    return junk_id3v2_load_url_frame (it, url_frame_mapping[f + URL_MAP_DDB], readptr, synched_size);
+                }
+            }
         }
     }
 
@@ -5133,10 +5456,22 @@ junk_rewrite_tags (playItem_t *it, uint32_t junk_flags, int id3v2_version, const
             }
         }
 
+        // remove URL link frames (they will be refilled from track metadata)
+        junk_field_names_t existing_wxxx;
+        memset (&existing_wxxx, 0, sizeof (existing_wxxx));
+        junk_id3v2_collect_wxxx_field_names (&id3v2, &existing_wxxx);
+        junk_id3v2_remove_url_frames (&id3v2);
+
         DB_metaInfo_t *meta = pl_get_metadata_head (it);
         while (meta) {
             if (strchr (":!_", meta->key[0])) {
                 break;
+            }
+
+            // URL link frames (W***, WXXX)
+            if (junk_id3v2_add_url_frames_from_meta (&id3v2, meta, &existing_wxxx)) {
+                meta = meta->next;
+                continue;
             }
 
             int noremap = 0;
@@ -5216,6 +5551,7 @@ junk_rewrite_tags (playItem_t *it, uint32_t junk_flags, int id3v2_version, const
             meta = meta->next;
         }
         junk_field_names_free (&existing_txxx);
+        junk_field_names_free (&existing_wxxx);
 
         pl_lock ();
         {
