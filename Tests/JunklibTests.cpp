@@ -31,6 +31,7 @@
 #include <fstream>
 #include <unistd.h>
 #include <gtest/gtest.h>
+#include <stdio.h>
 
 extern "C" {
     ConversionResult
@@ -597,4 +598,176 @@ TEST_F(JunklibID3v2DateTests, test_rewrite23As24_TYERAndTDAT_writesFullTDRC) {
     EXPECT_EQ(frameValue ("TDRC"), "2026-11-13");
     EXPECT_EQ(frameValue ("TYER"), "");
     EXPECT_EQ(frameValue ("TDAT"), "");
+}
+
+// ID3v2 URL link frames (W***, WXXX)
+
+static void
+_read_id3v2 (playItem_t *it, const char *path) {
+    DB_FILE *fp = vfs_fopen (path);
+    ASSERT_TRUE(fp != NULL);
+    junk_id3v2_read (it, fp);
+    vfs_fclose (fp);
+}
+
+static void
+_copy_file (const char *from, const char *to) {
+    FILE *in = fopen (from, "rb");
+    FILE *out = fopen (to, "wb");
+    ASSERT_TRUE(in != NULL && out != NULL);
+    char buf[4096];
+    size_t n;
+    while ((n = fread (buf, 1, sizeof (buf), in)) > 0) {
+        fwrite (buf, 1, n, out);
+    }
+    fclose (in);
+    fclose (out);
+}
+
+static int
+_count_frames (DB_id3v2_tag_t *tag, const char *frame_id) {
+    int count = 0;
+    for (DB_id3v2_frame_t *f = tag->frames; f; f = f->next) {
+        if (!strcmp (f->id, frame_id)) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static bool
+_url_frame_equals (DB_id3v2_tag_t *tag, const char *frame_id, const char *url) {
+    for (DB_id3v2_frame_t *f = tag->frames; f; f = f->next) {
+        if (!strcmp (f->id, frame_id)) {
+            return f->size == (int)strlen (url) && !memcmp (f->data, url, f->size);
+        }
+    }
+    return false;
+}
+
+// WXXX in ID3v2.4 written by deadbeef: UTF-8 description
+static bool
+_wxxx_has_description (DB_id3v2_tag_t *tag, const char *descr) {
+    size_t len = strlen (descr);
+    for (DB_id3v2_frame_t *f = tag->frames; f; f = f->next) {
+        if (!strcmp (f->id, "WXXX") && f->size > (int)len + 1 && f->data[0] == 3
+            && !memcmp (f->data + 1, descr, len) && f->data[1 + len] == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool
+_meta_equals (playItem_t *it, const char *key, const char *value) {
+    const char *v = pl_find_meta (it, key);
+    return v && !strcmp (v, value);
+}
+
+class JunklibURLFramesTests : public ::testing::Test {
+protected:
+    void SetUp () override {
+        snprintf (path24, sizeof (path24), "%s/TestData/url_frames_id3v2.4.mp3", dbplugindir);
+        snprintf (path23, sizeof (path23), "%s/TestData/url_frames_id3v2.3.mp3", dbplugindir);
+        snprintf (tmppath, sizeof (tmppath), "/tmp/ddb_test_url_frames.mp3");
+        it = pl_item_alloc_init (tmppath, "stdmpg");
+    }
+    void TearDown () override {
+        pl_item_unref (it);
+        unlink (tmppath);
+    }
+    char path24[PATH_MAX];
+    char path23[PATH_MAX];
+    char tmppath[PATH_MAX];
+    playItem_t *it;
+};
+
+TEST_F(JunklibURLFramesTests, test_readID3v24URLFrames_mappedToSpecFieldNames) {
+    _read_id3v2 (it, path24);
+
+    EXPECT_TRUE(_meta_equals (it, "COPYRIGHT_LEGAL_INFORMATION", "https://example.com/WCOP"));
+    EXPECT_TRUE(_meta_equals (it, "OFFICIAL_AUDIO_FILE_WEBPAGE", "https://example.com/WOAF"));
+    EXPECT_TRUE(_meta_equals (it, "OFFICIAL_AUDIO_SOURCE_WEBPAGE", "https://example.com/WOAS"));
+    EXPECT_TRUE(_meta_equals (it, "OFFICIAL_INTERNET_RADIO_STATION_HOMEPAGE", "https://example.com/WORS"));
+    EXPECT_TRUE(_meta_equals (it, "PAYMENT", "https://example.com/WPAY"));
+    EXPECT_TRUE(_meta_equals (it, "PUBLISHERS_OFFICIAL_WEBPAGE", "https://example.com/WPUB"));
+    EXPECT_TRUE(_meta_equals (it, "WWW", "https://example.com/WXXX"));
+    EXPECT_TRUE(_meta_equals (it, "WWW INTERNET RADIO WEBPAGE URL", "https://example.com/WXXX-radio"));
+}
+
+TEST_F(JunklibURLFramesTests, test_readID3v24RepeatedWCOMAndWOAR_readAsMultipleValues) {
+    _read_id3v2 (it, path24);
+
+    const char wcom[] = "https://example.com/WCOM-1\0https://example.com/WCOM-2\0";
+    DB_metaInfo_t *meta = pl_meta_for_key (it, "COMMERCIAL_INFORMATION");
+    ASSERT_TRUE(meta != NULL);
+    EXPECT_EQ(meta->valuesize, (int)sizeof (wcom) - 1);
+    EXPECT_TRUE(!memcmp (meta->value, wcom, sizeof (wcom) - 1));
+
+    const char woar[] = "https://example.com/WOAR-1\0https://example.com/WOAR-2\0";
+    meta = pl_meta_for_key (it, "OFFICIAL_ARTIST_WEBPAGE");
+    ASSERT_TRUE(meta != NULL);
+    EXPECT_EQ(meta->valuesize, (int)sizeof (woar) - 1);
+    EXPECT_TRUE(!memcmp (meta->value, woar, sizeof (woar) - 1));
+}
+
+TEST_F(JunklibURLFramesTests, test_readID3v23WXXXWithUTF16Description_descriptionDecoded) {
+    _read_id3v2 (it, path23);
+
+    EXPECT_TRUE(_meta_equals (it, "OFFICIAL_INTERNET_RADIO_STATION_HOMEPAGE", "https://example.com/WORS"));
+    EXPECT_TRUE(_meta_equals (it, "WWW Strona g\xc5\x82\xc3\xb3wna", "https://example.com/WXXX-utf16"));
+}
+
+TEST_F(JunklibURLFramesTests, test_rewriteID3v24_urlFieldsWrittenAsURLFramesNotTXXX) {
+    _copy_file (path24, tmppath);
+    _read_id3v2 (it, tmppath);
+    pl_replace_meta (it, "OFFICIAL_INTERNET_RADIO_STATION_HOMEPAGE", "https://example.com/WORS-new");
+    pl_delete_meta (it, "PAYMENT");
+    pl_add_meta (it, "WWW Added", "https://example.com/WXXX-added");
+
+    EXPECT_EQ(junk_rewrite_tags (it, JUNK_WRITE_ID3V2, 4, NULL), 0);
+
+    DB_id3v2_tag_t tag;
+    memset (&tag, 0, sizeof (tag));
+    DB_FILE *fp = vfs_fopen (tmppath);
+    ASSERT_TRUE(fp != NULL);
+    EXPECT_EQ(junk_id3v2_read_full (NULL, &tag, fp), 0);
+    vfs_fclose (fp);
+
+    EXPECT_EQ(_count_frames (&tag, "TXXX"), 0);
+    EXPECT_EQ(_count_frames (&tag, "WORS"), 1);
+    EXPECT_TRUE(_url_frame_equals (&tag, "WORS", "https://example.com/WORS-new"));
+    EXPECT_EQ(_count_frames (&tag, "WPAY"), 0);
+    EXPECT_EQ(_count_frames (&tag, "WCOM"), 2);
+    EXPECT_EQ(_count_frames (&tag, "WOAR"), 2);
+    EXPECT_EQ(_count_frames (&tag, "WCOP"), 1);
+    EXPECT_EQ(_count_frames (&tag, "WOAF"), 1);
+    EXPECT_EQ(_count_frames (&tag, "WOAS"), 1);
+    EXPECT_EQ(_count_frames (&tag, "WPUB"), 1);
+    EXPECT_EQ(_count_frames (&tag, "WXXX"), 3);
+    EXPECT_TRUE(_wxxx_has_description (&tag, "INTERNET RADIO WEBPAGE URL")); // case preserved
+    junk_id3v2_free (&tag);
+
+    // round trip
+    playItem_t *it2 = pl_item_alloc_init (tmppath, "stdmpg");
+    _read_id3v2 (it2, tmppath);
+    EXPECT_TRUE(_meta_equals (it2, "OFFICIAL_INTERNET_RADIO_STATION_HOMEPAGE", "https://example.com/WORS-new"));
+    EXPECT_TRUE(pl_find_meta (it2, "PAYMENT") == NULL);
+    EXPECT_TRUE(_meta_equals (it2, "WWW", "https://example.com/WXXX"));
+    EXPECT_TRUE(_meta_equals (it2, "WWW INTERNET RADIO WEBPAGE URL", "https://example.com/WXXX-radio"));
+    EXPECT_TRUE(_meta_equals (it2, "WWW Added", "https://example.com/WXXX-added"));
+    pl_item_unref (it2);
+}
+
+TEST_F(JunklibURLFramesTests, test_rewriteAsID3v23_urlFramesAndUTF16DescriptionPreserved) {
+    _copy_file (path23, tmppath);
+    _read_id3v2 (it, tmppath);
+
+    EXPECT_EQ(junk_rewrite_tags (it, JUNK_WRITE_ID3V2, 3, NULL), 0);
+
+    playItem_t *it2 = pl_item_alloc_init (tmppath, "stdmpg");
+    _read_id3v2 (it2, tmppath);
+    EXPECT_TRUE(_meta_equals (it2, "OFFICIAL_INTERNET_RADIO_STATION_HOMEPAGE", "https://example.com/WORS"));
+    EXPECT_TRUE(_meta_equals (it2, "WWW Strona g\xc5\x82\xc3\xb3wna", "https://example.com/WXXX-utf16"));
+    pl_item_unref (it2);
 }
